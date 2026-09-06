@@ -33,8 +33,8 @@ Files are never overwritten: a taken name gets `-2`, `-3`, … appended.
 With uv (recommended):
 
 ```bash
-git clone https://github.com/mostmark/openai-image-mcp-server.git
-cd openai-image-mcp-server
+git clone https://github.com/mostmark/openai-image-mcp.git
+cd openai-image-mcp
 uv sync
 uv run openai-image-mcp        # starts the server on stdio; Ctrl-C to stop
 ```
