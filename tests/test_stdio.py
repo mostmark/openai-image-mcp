@@ -34,5 +34,5 @@ def test_list_tools_over_stdio(tmp_path):
     assert set(gen["properties"]) == {"prompt", "size", "quality", "background", "output_format", "filename", "n"}
     assert gen["required"] == ["prompt"]
     edit = tools["edit_image"].input_schema
-    assert set(edit["required"]) == {"prompt", "reference_paths"}
-    assert edit["properties"]["reference_paths"]["maxItems"] == 8
+    assert edit["required"] == ["prompt"]
+    assert {"reference_paths", "reference_images", "preview_size"} <= set(edit["properties"])

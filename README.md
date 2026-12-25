@@ -186,6 +186,16 @@ All three are `edit_image` calls; the last one passes both files in `reference_p
 
 Masking is prompt-guided rather than pixel-exact, so keep the description of the change in the prompt.
 
+### Calling `edit_image` from a page or app
+
+Callers that cannot put files on the server's disk can send the references inline:
+
+- `reference_images`: base64 strings or `data:` URLs (png, jpeg or webp, at most 20 MB each). They can be
+  combined with `reference_paths`; the total is 1–8. They are written to a temporary directory for the API
+  call and then deleted, and the sidecar only records how many there were.
+- `preview_size`: longest side of the returned JPEG preview, 256–2048 (default 512). Raise it when the
+  preview itself is shown to a person.
+
 ### Picking up where you left off
 
 > What images have already been generated in this project?

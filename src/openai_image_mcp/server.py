@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import tempfile
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -14,9 +15,12 @@ from pydantic import Field
 
 from .client import ConfigError, ImageAPIError, ImageClient, Settings, load_settings
 from .images import (
+    MAX_PREVIEW_SIDE,
+    PREVIEW_MAX_SIDE,
     SIZE_PRESETS,
     ImageRequestError,
     ResolvedSize,
+    decode_inline_image,
     list_images,
     resolve_size,
     save_image,
@@ -116,6 +120,7 @@ def _build_result(
     output_format: str,
     filename: str | None,
     extra_metadata: dict[str, object],
+    preview_size: int = PREVIEW_MAX_SIDE,
 ) -> list[TextContent | Image]:
     settings = _get_settings()
     blocks: list[TextContent | Image] = []
@@ -136,6 +141,7 @@ def _build_result(
                 "output_format": output_format,
                 **extra_metadata,
             },
+            preview_max_side=preview_size,
         )
         note = ""
         if resolved.was_adjusted:
@@ -226,15 +232,18 @@ def generate_image(
         "pixels mark the region to change. Masking is prompt-guided rather than pixel-exact: the model "
         "treats the mask as strong guidance and may adjust areas near the edge, so always describe "
         "the desired change in the prompt too. Paths may be absolute or relative to the server's "
-        "working directory. " + _SIZE_RULES + " " + _RETURN_RULES
+        "working directory. "
+        "INLINE IMAGES: callers without access to the server's file system (such as a web page) can send "
+        "references as base64 in reference_images instead of, or together with, reference_paths; the "
+        "total is still 1-8. Prefer reference_paths whenever the files are on disk. " + _SIZE_RULES + " " + _RETURN_RULES
     )
 )
 def edit_image(
     prompt: Annotated[str, Field(description="What the new image should show; describe how the references should influence it.")],
     reference_paths: Annotated[
-        list[str],
-        Field(min_length=1, max_length=8, description="1-8 image files (png, jpeg, or webp) that guide the result."),
-    ],
+        list[str] | None,
+        Field(max_length=8, description="Image files (png, jpeg, or webp) that guide the result. 1-8 references in total, counting reference_images."),
+    ] = None,
     mask_path: Annotated[
         str | None,
         Field(description="Optional PNG mask for the first reference; transparent pixels mark the area to change."),
@@ -253,23 +262,48 @@ def edit_image(
         str | None,
         Field(description="Optional file name without extension. Defaults to a slug of the prompt plus a timestamp. Never overwrites."),
     ] = None,
+    reference_images: Annotated[
+        list[str] | None,
+        Field(max_length=8, description="Reference images sent inline as base64 or data: URLs (png, jpeg, or webp). Used after any reference_paths."),
+    ] = None,
+    preview_size: Annotated[
+        int,
+        Field(ge=256, le=MAX_PREVIEW_SIDE, description="Longest side in pixels of the returned JPEG preview. Raise it only when the preview itself is shown to a person."),
+    ] = PREVIEW_MAX_SIDE,
 ) -> list[TextContent | Image]:
     resolved = _prepare(size, background, output_format)
-    if not 1 <= len(reference_paths) <= 8:
-        raise ToolError("reference_paths must contain between 1 and 8 image files.")
+    reference_paths = reference_paths or []
+    reference_images = reference_images or []
+    if not 1 <= len(reference_paths) + len(reference_images) <= 8:
+        raise ToolError(
+            "Pass between 1 and 8 reference images in total, in reference_paths and/or reference_images."
+        )
     refs = [_resolve_input_path(p, "Reference image") for p in reference_paths]
+    try:
+        inline = [
+            decode_inline_image(raw, f"reference_images[{i}]") for i, raw in enumerate(reference_images)
+        ]
+    except ImageRequestError as exc:
+        raise ToolError(str(exc)) from exc
     mask = _resolve_input_path(mask_path, "Mask image") if mask_path else None
     client = _get_client()
     try:
-        images = client.edit(
-            prompt=prompt,
-            reference_paths=refs,
-            mask_path=mask,
-            size=resolved.final,
-            quality=quality,
-            background=background,
-            output_format=output_format,
-        )
+        # Inline references only live on disk for the duration of the API call.
+        with tempfile.TemporaryDirectory(prefix="openai-image-mcp-") as tmp:
+            inline_paths = []
+            for i, (data, extension) in enumerate(inline):
+                path = Path(tmp) / f"reference-{i + 1}.{extension}"
+                path.write_bytes(data)
+                inline_paths.append(path)
+            images = client.edit(
+                prompt=prompt,
+                reference_paths=refs + inline_paths,
+                mask_path=mask,
+                size=resolved.final,
+                quality=quality,
+                background=background,
+                output_format=output_format,
+            )
     except ImageAPIError as exc:
         raise ToolError(str(exc)) from exc
     return _build_result(
@@ -283,8 +317,10 @@ def edit_image(
         extra_metadata={
             "tool": "edit_image",
             "reference_paths": [str(p) for p in refs],
+            "inline_references": len(inline),
             "mask_path": str(mask) if mask else None,
         },
+        preview_size=preview_size,
     )
 
 

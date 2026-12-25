@@ -5,6 +5,8 @@ Nothing in this module talks to the network, so it is fully unit-testable.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import io
 import json
 import re
@@ -31,6 +33,11 @@ MAX_DIMENSION = 3840
 MAX_ASPECT = 3.0  # 3:1 .. 1:3
 PREVIEW_MAX_SIDE = 512
 PREVIEW_JPEG_QUALITY = 80
+
+MAX_PREVIEW_SIDE = 2048
+
+INLINE_IMAGE_FORMATS = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
+MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
 
 MIME_TYPES = {"png": "image/png", "jpeg": "image/jpeg", "webp": "image/webp"}
 
@@ -155,6 +162,34 @@ def make_preview(image_bytes: bytes, max_side: int = PREVIEW_MAX_SIDE) -> bytes:
         return buffer.getvalue()
 
 
+def decode_inline_image(raw: str, label: str = "Inline image") -> tuple[bytes, str]:
+    """Decode a base64 string or ``data:`` URL into ``(bytes, file extension)``.
+
+    The real format is read from the decoded data, never from the ``data:`` prefix.
+    """
+    text = (raw or "").strip()
+    if text[:5].lower() == "data:":
+        header, separator, text = text.partition(",")
+        if not separator or not header.lower().endswith(";base64"):
+            raise ImageRequestError(f"{label} is a data: URL, but not a base64-encoded one.")
+    text = "".join(text.split())
+    if len(text) > MAX_INLINE_IMAGE_BYTES * 4 // 3 + 4:
+        raise ImageRequestError(
+            f"{label} is larger than {MAX_INLINE_IMAGE_BYTES // (1024 * 1024)} MB."
+        )
+    try:
+        data = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ImageRequestError(f"{label} is not valid base64.") from exc
+    try:
+        with Image.open(io.BytesIO(data), formats=list(INLINE_IMAGE_FORMATS)) as img:
+            extension = INLINE_IMAGE_FORMATS[img.format or ""]
+            img.verify()
+    except Exception as exc:  # Pillow raises many different types for broken data
+        raise ImageRequestError(f"{label} is not a readable png, jpeg or webp image.") from exc
+    return data, extension
+
+
 def image_dimensions(image_bytes: bytes) -> tuple[int, int]:
     with Image.open(io.BytesIO(image_bytes)) as img:
         return img.size
@@ -177,6 +212,7 @@ def save_image(
     extension: str,
     filename: str | None,
     metadata: dict[str, Any],
+    preview_max_side: int = PREVIEW_MAX_SIDE,
 ) -> SavedImage:
     """Write the image and its ``.json`` sidecar, and build the preview."""
     path = build_output_path(output_dir, prompt, extension, filename)
@@ -198,7 +234,7 @@ def save_image(
         sidecar_path=sidecar.resolve(),
         width=width,
         height=height,
-        preview_jpeg=make_preview(image_bytes),
+        preview_jpeg=make_preview(image_bytes, preview_max_side),
     )
 
 
