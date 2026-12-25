@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 from pathlib import Path
 
@@ -9,6 +11,7 @@ import pytest
 from mcp.server.mcpserver import Image
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent
+from PIL import Image as PILImage
 
 from conftest import png_bytes
 from openai_image_mcp import server
@@ -105,6 +108,64 @@ def test_edit_image_passes_references_and_records_them(fake, tmp_path):
 def test_edit_image_missing_reference_is_a_tool_error(fake):
     with pytest.raises(ToolError, match="not found"):
         server.edit_image(prompt="x", reference_paths=["nope.png"])
+
+
+def test_edit_image_accepts_inline_references_after_paths(fake, tmp_path):
+    (tmp_path / "brand.png").write_bytes(png_bytes(64, 64))
+    inline = png_bytes(20, 10)
+    seen = []
+
+    def edit(**kwargs):
+        seen.extend((p, p.read_bytes()) for p in kwargs["reference_paths"])
+        return [png_bytes(1024, 1024)]
+
+    fake.edit = edit
+    encoded = base64.b64encode(inline).decode()
+    server.edit_image(
+        prompt="photo",
+        reference_paths=["brand.png"],
+        reference_images=[encoded, "data:image/jpeg;base64," + encoded],  # wrong type is ignored
+        filename="photo",
+    )
+    assert [p.name for p, _ in seen] == ["brand.png", "reference-1.png", "reference-2.png"]
+    assert seen[1][1] == seen[2][1] == inline
+    assert not seen[1][0].exists()  # temporary files are removed
+
+    sidecar = (tmp_path / "out" / "photo.json").read_text()
+    assert json.loads(sidecar)["inline_references"] == 2
+    assert encoded not in sidecar
+
+
+@pytest.mark.parametrize(
+    "raw, message",
+    [
+        ("not base64!", "not valid base64"),
+        ("data:image/png,abc", "not a base64-encoded"),
+        (base64.b64encode(b"plain text").decode(), "not a readable"),
+        ("", "not a readable"),
+    ],
+)
+def test_edit_image_rejects_bad_inline_references(fake, raw, message):
+    with pytest.raises(ToolError, match=message):
+        server.edit_image(prompt="x", reference_images=[raw])
+    assert fake.calls == []
+
+
+def test_edit_image_limits_total_references(fake):
+    encoded = base64.b64encode(png_bytes(8, 8)).decode()
+    with pytest.raises(ToolError, match="between 1 and 8"):
+        server.edit_image(prompt="x")
+    with pytest.raises(ToolError, match="between 1 and 8"):
+        server.edit_image(prompt="x", reference_paths=["a.png"], reference_images=[encoded] * 8)
+
+
+@pytest.mark.parametrize("extra, side", [({}, 512), ({"preview_size": 900}, 900)])
+def test_edit_image_preview_size(fake, extra, side):
+    encoded = base64.b64encode(png_bytes(8, 8)).decode()
+    blocks = server.edit_image(prompt="x", reference_images=[encoded], **extra)
+    preview = next(b for b in blocks if isinstance(b, Image)).to_image_content()
+    with PILImage.open(io.BytesIO(base64.b64decode(preview.data))) as img:
+        assert max(img.size) == side
 
 
 def test_api_failure_becomes_tool_error(fake):
